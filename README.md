@@ -7,6 +7,7 @@ ConnectIQ is a full-stack smart contact and relationship management application 
 - MongoDB-backed contacts, interactions, reminders, groups, tags, and notifications
 - JWT authentication with refresh-token rotation and owner-scoped API queries
 - Dashboard, analytics, global search, CSV export, calendar data, and relationship scoring
+- Contact profiles, validated CSV import, and recurring follow-up reminders
 - Optional rule-based AI fallback and consent-gated external AI workflow
 - Responsive React interface with landing, authentication, light/dark themes, and workspace navigation
 - Docker Compose, local development, seed data, and administrator bootstrap

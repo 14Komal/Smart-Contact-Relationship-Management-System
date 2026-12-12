@@ -23,6 +23,7 @@ import ScoreHistory from "./models/ScoreHistory.js";
 import AuditLog from "./models/AuditLog.js";
 import { authenticate, requireAdmin, type AuthRequest } from "./middleware/auth.js";
 import { calculateRelationshipScore } from "./services/scoring.js";
+import { parseContactCsv } from "./services/contactCsv.js";
 
 export const app = express();
 app.use(helmet());
@@ -36,6 +37,29 @@ const refreshSecret = () => process.env.JWT_REFRESH_SECRET || "development-refre
 const ok = (res: Response, data: unknown, meta?: unknown) => res.json({ success: true, data, ...(meta ? { meta } : {}) });
 const uid = (req: AuthRequest) => String(req.user._id);
 const ownerFilter = (req: AuthRequest, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ ownerId: uid(req), ...extra });
+
+async function findContactCsvDuplicates(ownerId: string, rows: ReturnType<typeof parseContactCsv>) {
+  const validRows = rows.filter(row => row.errors.length === 0);
+  const emails = [...new Set(validRows.map(row => row.contact.primaryEmail).filter((value): value is string => Boolean(value)))];
+  const phones = [...new Set(validRows.map(row => row.contact.primaryPhone).filter((value): value is string => Boolean(value)))];
+  const clauses: Record<string, unknown>[] = [];
+  if (emails.length) clauses.push({ primaryEmail: { $in: emails } });
+  if (phones.length) clauses.push({ primaryPhone: { $in: phones } });
+  const existing = clauses.length ? await Contact.find({ ownerId, deletedAt: null, $or: clauses }).select("_id primaryEmail primaryPhone").lean() : [];
+  const byEmail = new Map(existing.filter(contact => contact.primaryEmail).map(contact => [contact.primaryEmail!.toLowerCase(), String(contact._id)]));
+  const byPhone = new Map(existing.filter(contact => contact.primaryPhone).map(contact => [contact.primaryPhone!, String(contact._id)]));
+  const seen = new Set<string>();
+
+  return rows.map(row => {
+    const email = row.contact.primaryEmail?.toLowerCase();
+    const phone = row.contact.primaryPhone;
+    const existingContactId = (email && byEmail.get(email)) || (phone && byPhone.get(phone));
+    const fileKeys = [email && `email:${email}`, phone && `phone:${phone}`].filter((key): key is string => Boolean(key));
+    const duplicateInFile = fileKeys.some(key => seen.has(key));
+    fileKeys.forEach(key => seen.add(key));
+    return { ...row, existingContactId, duplicateInFile };
+  });
+}
 
 async function issueTokens(res: Response, user: any) {
   const accessToken = jwt.sign({ sub: String(user._id), role: user.role }, accessSecret(), { expiresIn: "15m" });
@@ -97,6 +121,54 @@ app.use("/api/v1/auth", auth);
 const api = express.Router();
 api.use(authenticate);
 
+api.post("/contacts/import/preview", async (req: AuthRequest, res) => {
+  if (typeof req.body.csv !== "string" || req.body.csv.length > 1_000_000) {
+    return res.status(400).json({ success: false, error: { message: "Provide CSV text smaller than 1 MB" } });
+  }
+  try {
+    const rows = await findContactCsvDuplicates(uid(req), parseContactCsv(req.body.csv));
+    ok(res, {
+      rows,
+      validCount: rows.filter(row => row.errors.length === 0 && !row.duplicateInFile).length,
+      invalidCount: rows.filter(row => row.errors.length > 0).length,
+      duplicateCount: rows.filter(row => row.existingContactId || row.duplicateInFile).length
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, error: { message: error instanceof Error ? error.message : "Could not read CSV" } });
+  }
+});
+api.post("/contacts/import", async (req: AuthRequest, res) => {
+  if (typeof req.body.csv !== "string" || req.body.csv.length > 1_000_000) {
+    return res.status(400).json({ success: false, error: { message: "Provide CSV text smaller than 1 MB" } });
+  }
+  if (!["skip", "update"].includes(req.body.duplicateMode)) {
+    return res.status(400).json({ success: false, error: { message: "Choose whether to skip or update duplicates" } });
+  }
+  try {
+    const rows = await findContactCsvDuplicates(uid(req), parseContactCsv(req.body.csv));
+    const inserts: Record<string, unknown>[] = [];
+    const updates: Array<{ updateOne: { filter: Record<string, unknown>; update: { $set: Record<string, unknown> } } }> = [];
+    let skipped = 0;
+    let invalid = 0;
+    for (const row of rows) {
+      if (row.errors.length || row.duplicateInFile) {
+        row.errors.length ? invalid++ : skipped++;
+      } else if (row.existingContactId) {
+        if (req.body.duplicateMode === "update") {
+          updates.push({ updateOne: { filter: { _id: row.existingContactId, ownerId: uid(req) }, update: { $set: row.contact } } });
+        } else skipped++;
+      } else {
+        inserts.push({ ...row.contact, ownerId: uid(req) });
+      }
+    }
+    if (updates.length) await Contact.bulkWrite(updates);
+    if (inserts.length) await Contact.insertMany(inserts);
+    ok(res, { created: inserts.length, updated: updates.length, skipped, invalid });
+  } catch (error) {
+    res.status(400).json({ success: false, error: { message: error instanceof Error ? error.message : "Could not import CSV" } });
+  }
+});
+
 api.get("/contacts", async (req: AuthRequest, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
@@ -117,12 +189,13 @@ api.post("/contacts", async (req: AuthRequest, res) => {
 api.get("/contacts/:id", async (req: AuthRequest, res) => {
   const contact = await Contact.findOne(ownerFilter(req, { _id: req.params.id, deletedAt: null }));
   if (!contact) return res.status(404).json({ success: false, error: { message: "Contact not found" } });
-  const [interactions, reminders, score] = await Promise.all([
+  const [interactions, reminders, score, scoreHistory] = await Promise.all([
     Interaction.find(ownerFilter(req, { contactId: contact._id })).sort({ date: -1 }).limit(50),
     Reminder.find(ownerFilter(req, { contactId: contact._id })).sort({ dueAt: 1 }),
-    calculateRelationshipScore(uid(req), String(contact._id), contact.preferredFrequency)
+    calculateRelationshipScore(uid(req), String(contact._id), contact.preferredFrequency),
+    ScoreHistory.find(ownerFilter(req, { contactId: contact._id })).sort({ createdAt: -1 }).limit(12).lean()
   ]);
-  ok(res, { contact, interactions, reminders, relationshipScore: score });
+  ok(res, { contact, interactions, reminders, relationshipScore: score, scoreHistory });
 });
 api.patch("/contacts/:id", async (req: AuthRequest, res) => {
   const contact = await Contact.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: req.body }, { new: true, runValidators: true });
@@ -201,10 +274,34 @@ api.delete("/interactions/:id", async (req: AuthRequest, res) => {
   ok(res, { deleted: true });
 });
 
-api.get("/reminders", crud(Reminder).list);
-api.post("/reminders", async (req: AuthRequest, res) => ok(res, await Reminder.create({ ...req.body, ownerId: uid(req) })));
+api.get("/reminders", async (req: AuthRequest, res, next) => {
+  try {
+    const now = new Date();
+    const activeStatuses = ["pending", "upcoming", "overdue"];
+    await Promise.all([
+      Reminder.updateMany(ownerFilter(req, { status: { $in: activeStatuses }, dueAt: { $lt: now } }), { $set: { status: "overdue" } }),
+      Reminder.updateMany(ownerFilter(req, { status: { $in: activeStatuses }, dueAt: { $gte: now } }), { $set: { status: "upcoming" } }),
+      Reminder.updateMany(ownerFilter(req, { status: "snoozed", snoozeUntil: { $lte: now }, dueAt: { $lt: now } }), { $set: { status: "overdue" } }),
+      Reminder.updateMany(ownerFilter(req, { status: "snoozed", snoozeUntil: { $lte: now }, dueAt: { $gte: now } }), { $set: { status: "upcoming" } })
+    ]);
+    await crud(Reminder).list(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+api.post("/reminders", async (req: AuthRequest, res) => {
+  if (req.body.contactId && !await Contact.exists(ownerFilter(req, { _id: req.body.contactId, deletedAt: null }))) {
+    return res.status(404).json({ success: false, error: { message: "Contact not found" } });
+  }
+  ok(res, await Reminder.create({ ...req.body, ownerId: uid(req) }));
+});
 api.patch("/reminders/:id", async (req: AuthRequest, res) => {
-  const item = await Reminder.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: req.body }, { new: true, runValidators: true });
+  const allowedFields = ["title", "description", "contactId", "dueAt", "priority", "type", "recurrence", "status"];
+  const updates = Object.fromEntries(allowedFields.filter(field => field in req.body).map(field => [field, req.body[field]]));
+  if (updates.contactId && !await Contact.exists(ownerFilter(req, { _id: updates.contactId, deletedAt: null }))) {
+    return res.status(404).json({ success: false, error: { message: "Contact not found" } });
+  }
+  const item = await Reminder.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: updates }, { new: true, runValidators: true });
   if (!item) return res.status(404).json({ success: false, error: { message: "Reminder not found" } });
   ok(res, item);
 });
@@ -212,7 +309,46 @@ api.delete("/reminders/:id", async (req: AuthRequest, res) => {
   if (!await Reminder.findOneAndDelete(ownerFilter(req, { _id: req.params.id }))) return res.status(404).json({ success: false, error: { message: "Reminder not found" } });
   ok(res, { deleted: true });
 });
-api.post("/reminders/:id/complete", async (req: AuthRequest, res) => ok(res, await Reminder.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: { status: "completed", completionDate: new Date() } }, { new: true })));
+api.post("/reminders/:id/complete", async (req: AuthRequest, res) => {
+  const reminder = await Reminder.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: { status: "completed", completionDate: new Date() } }, { new: true });
+  if (!reminder) return res.status(404).json({ success: false, error: { message: "Reminder not found" } });
+  let nextReminder = null;
+  if (reminder.recurrence !== "none") {
+    let nextDue = new Date(reminder.dueAt);
+    const advance = (date: Date) => {
+      const next = new Date(date);
+      if (reminder.recurrence === "daily") next.setDate(next.getDate() + 1);
+      if (reminder.recurrence === "weekly") next.setDate(next.getDate() + 7);
+      if (reminder.recurrence === "monthly") {
+        const monthDay = next.getDate();
+        next.setDate(1);
+        next.setMonth(next.getMonth() + 1);
+        const lastDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+        next.setDate(Math.min(monthDay, lastDay));
+      }
+      if (reminder.recurrence === "yearly") {
+        const month = next.getMonth(), day = next.getDate();
+        next.setFullYear(next.getFullYear() + 1, month, 1);
+        next.setDate(Math.min(day, new Date(next.getFullYear(), month + 1, 0).getDate()));
+      }
+      return next;
+    };
+    const now = new Date();
+    do { nextDue = advance(nextDue); } while (nextDue <= now);
+    nextReminder = await Reminder.create({
+      ownerId: reminder.ownerId,
+      contactId: reminder.contactId,
+      title: reminder.title,
+      description: reminder.description,
+      dueAt: nextDue,
+      priority: reminder.priority,
+      type: reminder.type,
+      recurrence: reminder.recurrence,
+      status: "upcoming"
+    });
+  }
+  ok(res, { completed: reminder, nextReminder });
+});
 api.post("/reminders/:id/snooze", async (req: AuthRequest, res) => {
   const until = req.body.snoozeUntil ? new Date(req.body.snoozeUntil) : new Date(Date.now() + 24 * 3600000);
   ok(res, await Reminder.findOneAndUpdate(ownerFilter(req, { _id: req.params.id }), { $set: { status: "snoozed", snoozeUntil: until } }, { new: true }));

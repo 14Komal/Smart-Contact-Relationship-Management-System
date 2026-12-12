@@ -8,7 +8,7 @@ const reminderSchema = new Schema({
   dueAt: { type: Date, required: true, index: true },
   priority: { type: String, enum: ["low", "medium", "high"], default: "medium" },
   type: { type: String, default: "follow_up" },
-  recurrence: { type: String, default: "none" },
+  recurrence: { type: String, enum: ["none", "daily", "weekly", "monthly", "yearly"], default: "none" },
   status: { type: String, enum: ["pending", "upcoming", "overdue", "completed", "snoozed", "cancelled"], default: "pending", index: true },
   completionDate: Date,
   snoozeUntil: Date
