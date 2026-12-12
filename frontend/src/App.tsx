@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import "./App.css";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
+const API = import.meta.env.VITE_API_URL || "http://localhost:5050";
 
 async function api(path: string, options: RequestInit = {}) {
   const token = localStorage.getItem("connectiq_access");
