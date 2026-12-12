@@ -44,6 +44,20 @@ function AuthPage({ mode }: { mode: "login" | "register" }) {
   const navigate = useNavigate();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  async function loginAsDemo() {
+    setBusy(true);
+    setError("");
+    try {
+      const body = await api("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email: "demo@example.com", password: "DemoPass123!" }) });
+      localStorage.setItem("connectiq_access", body.data.accessToken);
+      localStorage.setItem("connectiq_user", JSON.stringify(body.data.user));
+      navigate("/app/contacts");
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault(); setBusy(true); setError("");
     const form = new FormData(e.currentTarget);
@@ -54,7 +68,7 @@ function AuthPage({ mode }: { mode: "login" | "register" }) {
       navigate("/app");
     } catch (err: any) { setError(err.message); } finally { setBusy(false); }
   }
-  return <div className="auth-page"><Link className="brand auth-brand" to="/"><span className="brand-mark">C</span>ConnectIQ</Link><form className="auth-card" onSubmit={submit}><span className="eyebrow">{mode === "login" ? "WELCOME BACK" : "GET STARTED"}</span><h1>{mode === "login" ? "Sign in to ConnectIQ" : "Create your workspace"}</h1>{mode === "register" && <label>Full name<input name="name" required placeholder="Alex Morgan" /></label>}<label>Email address<input name="email" type="email" required placeholder="you@example.com" /></label><label>Password<input name="password" type="password" required minLength={8} placeholder="At least 8 characters" /></label>{error && <div className="form-error">{error}</div>}<button className="btn primary large" disabled={busy}>{busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}</button><p>{mode === "login" ? "New to ConnectIQ?" : "Already have an account?"} <Link to={mode === "login" ? "/register" : "/login"}>{mode === "login" ? "Create account" : "Sign in"}</Link></p></form></div>;
+  return <div className="auth-page"><Link className="brand auth-brand" to="/"><span className="brand-mark">C</span>ConnectIQ</Link><form className="auth-card" onSubmit={submit}><span className="eyebrow">{mode === "login" ? "WELCOME BACK" : "GET STARTED"}</span><h1>{mode === "login" ? "Sign in to ConnectIQ" : "Create your workspace"}</h1>{mode === "register" && <label>Full name<input name="name" required placeholder="Alex Morgan" /></label>}<label>Email address<input name="email" type="email" required placeholder="you@example.com" /></label><label>Password<input name="password" type="password" required minLength={8} placeholder="At least 8 characters" /></label>{error && <div className="form-error">{error}</div>}<button className="btn primary large" disabled={busy}>{busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}</button>{mode === "login" && <button type="button" className="btn ghost large demo-btn" onClick={loginAsDemo} disabled={busy}>Try demo workspace</button>}<p>{mode === "login" ? "New to ConnectIQ?" : "Already have an account?"} <Link to={mode === "login" ? "/register" : "/login"}>{mode === "login" ? "Create account" : "Sign in"}</Link></p></form></div>;
 }
 
 const navItems = [
@@ -95,10 +109,40 @@ function BarChart({ data }: { data: any[] }) {
 }
 
 function Contacts({ favorite=false }: { favorite?: boolean }) {
-  const [items,setItems]=useState<any[]>([]), [loading,setLoading]=useState(true), [error,setError]=useState("");
-  useEffect(()=>{api(`/api/v1/contacts?favorite=${favorite ? "true" : "false"}`).then(r=>setItems(r.data)).catch(e=>setError(e.message)).finally(()=>setLoading(false));},[favorite]);
+  const [items,setItems]=useState<any[]>([]), [loading,setLoading]=useState(true), [error,setError]=useState(""), [showForm,setShowForm]=useState(false);
+  async function loadContacts() {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await api(`/api/v1/contacts?favorite=${favorite ? "true" : "false"}&limit=100`);
+      setItems(response.data);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(()=>{loadContacts();},[favorite]);
+  async function addContact(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    try {
+      await api("/api/v1/contacts", { method:"POST", body:JSON.stringify({
+        firstName:String(form.get("firstName")).trim(),
+        lastName:String(form.get("lastName")).trim(),
+        primaryEmail:String(form.get("primaryEmail")).trim(),
+        organization:String(form.get("organization")).trim(),
+        jobTitle:String(form.get("jobTitle")).trim(),
+        category:String(form.get("category"))
+      }) });
+      setShowForm(false);
+      await loadContacts();
+    } catch (err:any) {
+      setError(err.message);
+    }
+  }
   if(error)return <ErrorState message={error}/>;
-  return <><div className="page-heading"><div><span className="eyebrow">{favorite?"FAVORITES":"DIRECTORY"}</span><h1>{favorite?"Favorite contacts":"All contacts"}</h1></div><button className="btn primary"><Plus size={16}/> Add contact</button></div>{loading?<LoadingCards/>:<div className="contact-grid">{items.map(c=><article className="contact-card" key={c._id}><span className="avatar large lilac">{c.firstName?.[0]}{c.lastName?.[0]}</span><div><h3>{c.firstName} {c.lastName}</h3><p>{c.jobTitle || "Contact"}{c.organization ? ` · ${c.organization}`:""}</p></div><span className="badge">{c.category}</span></article>)}</div>}{!loading&&!items.length&&<Empty text="No contacts yet"/>}</>;
+  return <><div className="page-heading"><div><span className="eyebrow">{favorite?"FAVORITES":"DIRECTORY"}</span><h1>{favorite?"Favorite contacts":"All contacts"}</h1></div><button className="btn primary" onClick={()=>setShowForm(true)}><Plus size={16}/> Add contact</button></div>{showForm&&<div className="modal-backdrop" onMouseDown={()=>setShowForm(false)}><form className="contact-modal" onSubmit={addContact} onMouseDown={event=>event.stopPropagation()}><div className="panel-head"><h2>Add contact</h2><button type="button" className="icon-btn" onClick={()=>setShowForm(false)}><X size={18}/></button></div><div className="form-grid"><label>First name<input name="firstName" required /></label><label>Last name<input name="lastName" /></label><label>Email<input name="primaryEmail" type="email" /></label><label>Organization<input name="organization" /></label><label>Job title<input name="jobTitle" /></label><label>Category<select name="category" defaultValue="Professional connections">{["Family","Friends","Colleagues","Clients","Recruiters","Mentors","Business partners","Alumni","Professional connections","Other"].map(category=><option key={category}>{category}</option>)}</select></label></div><div className="modal-actions"><button type="button" className="btn ghost" onClick={()=>setShowForm(false)}>Cancel</button><button className="btn primary">Save contact</button></div></form></div>}{loading?<LoadingCards/>:<div className="contact-grid">{items.map(c=><article className="contact-card" key={c._id}><span className="avatar large lilac">{c.firstName?.[0]}{c.lastName?.[0]}</span><div><h3>{c.firstName} {c.lastName}</h3><p>{c.jobTitle || "Contact"}{c.organization ? ` · ${c.organization}`:""}</p></div><span className="badge">{c.category}</span></article>)}</div>}{!loading&&!items.length&&<Empty text="No contacts yet"/>}</>;
 }
 
 function Reminders() {
