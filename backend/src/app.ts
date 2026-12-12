@@ -100,14 +100,13 @@ api.use(authenticate);
 api.get("/contacts", async (req: AuthRequest, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-  const filter: Record<string, unknown> = ownerFilter(req, { deletedAt: null });
+  const filter: Record<string, unknown> = ownerFilter(req, { deletedAt: null, archived: req.query.archived === "true" });
   if (req.query.search) {
     const q = String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     filter.$or = [{ firstName: { $regex: q, $options: "i" } }, { lastName: { $regex: q, $options: "i" } }, { primaryEmail: { $regex: q, $options: "i" } }, { organization: { $regex: q, $options: "i" } }];
   }
   if (req.query.category) filter.category = req.query.category;
   if (req.query.favorite === "true") filter.favorite = true;
-  if (req.query.archived === "true") filter.archived = true;
   const [items, total] = await Promise.all([Contact.find(filter).sort({ firstName: 1 }).skip((page - 1) * limit).limit(limit), Contact.countDocuments(filter)]);
   ok(res, items, { page, limit, total, pages: Math.ceil(total / limit) });
 });
