@@ -234,7 +234,7 @@ api.get("/dashboard", async (req: AuthRequest, res) => {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const [contacts, interactions, reminders, notifications] = await Promise.all([
-    Contact.find(ownerFilter(req, { deletedAt: null })).lean(),
+    Contact.find(ownerFilter(req, { deletedAt: null, archived: false })).lean(),
     Interaction.find(owner).sort({ date: -1 }).lean(),
     Reminder.find(owner).lean(),
     Notification.find(owner).sort({ createdAt: -1 }).limit(20).lean()
@@ -244,10 +244,32 @@ api.get("/dashboard", async (req: AuthRequest, res) => {
   const scores = contacts.map(c => c.relationshipScore).filter((n): n is number => typeof n === "number");
   const avgScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
   const categoryDistribution = contacts.reduce((acc: Record<string, number>, c) => { acc[c.category || "Other"] = (acc[c.category || "Other"] || 0) + 1; return acc; }, {});
+  const contactById = new Map(contacts.map(contact => [String(contact._id), contact]));
+  const priorityContacts = contacts
+    .filter(contact => contact.priority === "high")
+    .sort((a, b) => {
+      const aDate = a.lastInteractionDate ? new Date(a.lastInteractionDate).getTime() : 0;
+      const bDate = b.lastInteractionDate ? new Date(b.lastInteractionDate).getTime() : 0;
+      return aDate - bDate;
+    })
+    .slice(0, 6);
+  const upcomingReminders = reminders
+    .filter(reminder => !["completed", "cancelled"].includes(reminder.status) && new Date(reminder.dueAt) >= now)
+    .sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime())
+    .slice(0, 6)
+    .map(reminder => {
+      const contact = reminder.contactId ? contactById.get(String(reminder.contactId)) : undefined;
+      return { ...reminder, contactName: contact ? `${contact.firstName} ${contact.lastName}`.trim() : undefined };
+    });
   ok(res, {
     summary: { totalContacts: contacts.length, activeRelationships: scores.filter(s => s >= 60).length, attention: scores.filter(s => s < 60).length, upcomingFollowUps: upcoming, overdue, interactionsThisMonth: interactions.filter(i => new Date(i.date) >= monthStart).length, averageRelationshipScore: avgScore },
-    recentInteractions: interactions.slice(0, 8),
-    upcomingReminders: reminders.filter(r => r.status !== "completed").sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime()).slice(0, 8),
+    recentInteractions: interactions.slice(0, 8).map(interaction => {
+      const contact = contactById.get(String(interaction.contactId));
+      return { ...interaction, contactName: contact ? `${contact.firstName} ${contact.lastName}`.trim() : undefined };
+    }),
+    priorityContacts,
+    upcomingReminders,
+    overdueReminders: reminders.filter(r => !["completed", "cancelled"].includes(r.status) && new Date(r.dueAt) < now).sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime()).slice(0, 6),
     recentlyAdded: contacts.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 8),
     categoryDistribution: Object.entries(categoryDistribution).map(([name, value]) => ({ name, value })),
     notifications
