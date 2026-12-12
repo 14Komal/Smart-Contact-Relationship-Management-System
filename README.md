@@ -27,6 +27,13 @@ npm run dev -- --host 0.0.0.0 --port 4174
 
 Demo login: `demo@example.com` / `DemoPass123!`
 
+Add 50 synthetic contacts to an existing demo workspace:
+
+```bash
+cd backend
+npm run add-dummy
+```
+
 ## Current local URLs
 
 - Frontend: http://localhost:4174
